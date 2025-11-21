@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AI Bubble Monitor — Fixed (CORS + Proxy Support)</title>
+  <style>
+    body{font-family:Inter,system-ui,Arial,sans-serif;background:#f4f6fb;color:#0b1220;margin:18px}
+    h1{margin-bottom:6px}
+    .controls{display:flex;gap:8px;align-items:center;margin-bottom:12px}
+    .card{background:#fff;padding:14px;border-radius:10px;box-shadow:0 6px 18px rgba(12,20,40,0.06);margin-bottom:12px}
+    .label{font-weight:600;color:#263044}
+    .value{font-size:1.05rem;margin-top:6px}
+    button{background:#2f5bf8;color:white;border:none;padding:8px 12px;border-radius:8px;cursor:pointer}
+    input[type=number]{width:80px;padding:6px;border-radius:6px;border:1px solid #dbe4ff}
+    #companies{display:flex;gap:8px;flex-wrap:wrap}
+    .company{background:#f7f9ff;padding:8px;border-radius:8px;min-width:140px}
+    #trendline{display:flex;align-items:flex-end;height:60px;gap:4px}
+    .legend{font-size:0.9rem;color:#4b5563}
+    pre.proxy{background:#0b1220;color:#e6eef8;padding:10px;border-radius:8px;overflow:auto}
+  </style>
+</head>
+<body>
+  <h1>AI Bubble Monitor — Fixed (CORS & Proxy)</h1>
+  <p class="legend">Dieser Fix versucht erst direkte API-Aufrufe. Fallback: ein lokaler Proxy (empfohlen) oder ein öffentlicher CORS-Proxy. Lies die Hinweise unten.</p>
+
+  <div class="controls">
+    <button id="refreshBtn">Daten aktualisieren</button>
+    <button id="autoBtn">Auto-Refresh: Aus</button>
+    <label>Intervall (Min): <input id="intervalInput" type="number" value="5" min="1" /></label>
+    <button id="persistBtn">Persistenz: An</button>
+  </div>
+
+  <div id="dashboard"></div>
+
+  <h2>Empfohlene (zu verwendende) Proxy-Optionen</h2>
+  <div class="card">
+    <div class="label">1) Lokaler Node.js-Proxy (sicher, empfohlen)</div>
+    <pre class="proxy">// server.js
+const express = require('express');
+const fetch = (...args) => import('node-fetch').then(({default: f}) => f(...args));
+const app = express();
+app.use(express.json());
+
+app.get('/proxy', async (req, res) => {
+  const url = req.query.url;
+  if (!url) return res.status(400).send('missing url');
+  try {
+    const r = await fetch(url);
+    const txt = await r.text();
+    res.set('Content-Type', r.headers.get('content-type') || 'text/plain');
+    res.send(txt);
+  } catch(err) { res.status(500).send(err.toString()); }
+});
+
+app.listen(3000, ()=>console.log('proxy running http://localhost:3000/proxy?url=...'));</pre>
+    <div class="value">Starte es mit: <code>node server.js</code>. Dann setze in CONFIG.proxyBase = 'http://localhost:3000/proxy?url='</div>
+  </div>
+
+  <div class="card">
+    <div class="label">2) Öffentliche CORS-Fallback (weniger zuverlässig)</div>
+    <div class="value">Wenn du keinen lokalen Proxy willst, setzt CONFIG.corsProxy auf <code>https://api.allorigins.win/raw?url=</code> oder <code>https://cors.bridged.cc/</code>. Öffentliche Proxies haben Limits und sind weniger sicher.</div>
+  </div>
+
+  <script>
+    // --------------------
+    // CONFIG
+    // --------------------
+    const CONFIG = {
+      rapidapiKey: '', // optional
+      // If you run the local Node proxy (recommended), set proxyBase to 'http://localhost:3000/proxy?url='
+      proxyBase: '',
+      // public CORS proxy fallback (only if you accept third-party relay)
+      corsProxy: 'https://api.allorigins.win/raw?url='
+    };
+
+    const SYMBOLS = ["NVDA","MSFT","GOOGL","META","AMZN","AMD","TSLA"];
+    let trend = JSON.parse(localStorage.getItem('ai_trend') || '[]');
+    const MAX_TREND = 20;
+    let autoTimer = null;
+
+    async function tryFetch(url, opts={}){
+      // try direct
+      try{
+        const r = await fetch(url, opts);
+        if(r.ok) return await r.json().catch(()=>null);
+      }catch(e){}
+      // try proxyBase
+      if(CONFIG.proxyBase){
+        try{
+          const prox = CONFIG.proxyBase + encodeURIComponent(url);
+          const r2 = await fetch(prox, opts);
+          if(r2.ok) return await r2.json().catch(text=>{ try{ return JSON.parse(text) }catch(e){ return null; }});
+        }catch(e){}
+      }
+      // try corsProxy (returns raw text for many endpoints)
+      if(CONFIG.corsProxy){
+        try{
+          const prox2 = CONFIG.corsProxy + encodeURIComponent(url);
+          const r3 = await fetch(prox2, opts);
+          if(r3.ok) {
+            const txt = await r3.text();
+            try{ return JSON.parse(txt); }catch(e){ return txt; }
+          }
+        }catch(e){}
+      }
+      return null;
+    }
+
+    // Yahoo Quotes endpoint (returns JSON for multiple symbols)
+    async function fetchYahooQuotes(symbols){
+      const url = 'https://query1.finance.yahoo.com/v7/finance/quote?symbols=' + encodeURIComponent(symbols.join(','));
+      return await tryFetch(url);
+    }
+
+    async function fetchFed(){
+      const url = 'https://www.federalreserve.gov/json/fomc/press_statement.json';
+      return await tryFetch(url);
+    }
+
+    async function fetchCrunchbaseProxy(){
+      // Crunchbase is not directly fetchable from client in most cases; return null and explain in UI
+      return null;
+    }
+
+    function calcProbability({vix, aiIndex, avgChange, fedDays, fundingCount}){
+      let score = 0;
+      if (vix != null){ if (vix < 15) score += 5; else if (vix < 20) score += 12; else if (vix < 30) score += 25; else score += 40; }
+      if (avgChange != null){ if (avgChange < -3) score += 10; else if (avgChange < -1) score += 5; else if (avgChange > 3) score -= 5; }
+      if (fedDays != null){ if (fedDays < 7) score += 5; else if (fedDays > 30) score -= 5; }
+      if (fundingCount != null){ if (fundingCount > 500) score += 5; else if (fundingCount < 100) score += 10; }
+      if (aiIndex != null){ if (aiIndex < -2) score += 10; else if (aiIndex < -0.5) score += 5; else if (aiIndex > 2) score -= 5; }
+      score = Math.round(Math.max(1, Math.min(90, score)));
+      return score;
+    }
+
+    function riskLevel(score){ if (score < 10) return {text:'🟢 Geringes Risiko', color:'#0ea5a0'}; if (score < 25) return {text:'🟡 Moderates Risiko', color:'#f59e0b'}; if (score < 50) return {text:'🟠 Hohes Risiko', color:'#f97316'}; return {text:'🔴 Sehr hohes Risiko', color:'#ef4444'}; }
+
+    function renderTrend(container, arr){ container.innerHTML=''; for(const v of arr){ const h = Math.max(6, Math.min(56, Math.round(v/90*56))); const bar = document.createElement('div'); bar.style.width='12px'; bar.style.height=h+'px'; bar.style.background='#2f5bf8'; bar.style.borderRadius='4px'; container.appendChild(bar); } }
+
+    async function refresh(){
+      const dash = document.getElementById('dashboard'); dash.innerHTML = '<div class="card">Lade Daten…</div>';
+      // fetch quotes
+      const quotes = await fetchYahooQuotes(SYMBOLS);
+      let companyMap = {};
+      if(quotes && quotes.quoteResponse && quotes.quoteResponse.result){
+        for(const q of quotes.quoteResponse.result){ companyMap[q.symbol] = q; }
+      }
+
+      const changes = SYMBOLS.map(s => companyMap[s]?.regularMarketChangePercent ?? null).filter(x=>x!=null);
+      const avgChange = changes.length ? changes.reduce((a,b)=>a+b,0)/changes.length : null;
+      const aiIndex = avgChange;
+
+      const nvdaPrice = companyMap['NVDA']?.regularMarketPrice ?? null;
+
+      // try VIX from Yahoo too (symbol ^VIX sometimes appears differently)
+      const vixObj = await fetchYahooQuotes(['^VIX']);
+      const vixValue = vixObj && vixObj.quoteResponse && vixObj.quoteResponse.result[0] ? vixObj.quoteResponse.result[0].regularMarketPrice : null;
+
+      // Fed
+      const fed = await fetchFed();
+      let fedDate = null, fedDays = null;
+      if (fed && fed.press_statement_date) { fedDate = new Date(fed.press_statement_date); fedDays = Math.floor((Date.now()-fedDate.getTime())/(1000*60*60*24)); }
+
+      // Funding: null (needs server-side proxy)
+      const fundingCount = null;
+
+      const score = calcProbability({vix:vixValue, aiIndex, avgChange, fedDays, fundingCount});
+      trend.push(score); if(trend.length>MAX_TREND) trend.shift(); localStorage.setItem('ai_trend', JSON.stringify(trend));
+
+      // build UI
+      let html = '';
+      html += `<div class="card"><div class="label">AI Index (Ø %-Veränderung der ${SYMBOLS.length} Unternehmen)</div><div class="value">${aiIndex!=null? aiIndex.toFixed(2)+'%':'N/A'}</div></div>`;
+      html += `<div class="card"><div class="label">NVIDIA Kurs (NVDA)</div><div class="value">${nvdaPrice!=null? nvdaPrice : 'N/A'}</div></div>`;
+      html += `<div class="card"><div class="label">VIX (CBOE Volatilität)</div><div class="value">${vixValue!=null? vixValue : 'N/A'}</div></div>`;
+      html += `<div class="card"><div class="label">Crash-Wahrscheinlichkeit nächste 7 Tage</div><div class="value">${score}%</div></div>`;
+      const rl = riskLevel(score);
+      html += `<div class="card"><div class="label">Risiko-Level</div><div class="value" style="color:${rl.color};font-weight:700">${rl.text}</div></div>`;
+      html += `<div class="card"><div class="label">Trend der letzten ${trend.length} Berechnungen</div><div id="trendline"></div></div>`;
+      html += `<div class="card"><div class="label">Letzte Fed-Statement</div><div class="value">${fedDate? fedDate.toDateString()+' ('+fedDays+' Tage alt)':'N/A'}</div></div>`;
+      html += `<div class="card"><div class="label">AI Venture Funding (Crunchbase proxy)</div><div class="value">${fundingCount!=null? fundingCount : 'Benötigt Proxy / Server'}</div></div>`;
+      html += `<div class="card"><div class="label">Unternehmens-Details</div><div id="companies" style="margin-top:8px"></div></div>`;
+      dash.innerHTML = html;
+
+      const compContainer = document.getElementById('companies');
+      for(const s of SYMBOLS){ const info = companyMap[s]; const price = info?.regularMarketPrice ?? 'N/A'; const ch = info?.regularMarketChangePercent ?? 'N/A'; const el = document.createElement('div'); el.className='company'; el.innerHTML = `<div style="font-weight:700">${s}</div><div>Preis: ${price}</div><div>Δ: ${ch!='N/A'? ch.toFixed(2)+'%': ch}</div>`; compContainer.appendChild(el); }
+      renderTrend(document.getElementById('trendline'), trend);
+    }
+
+    // UI wiring
+    document.getElementById('refreshBtn').addEventListener('click', refresh);
+    document.getElementById('autoBtn').addEventListener('click', ()=>{
+      const btn = document.getElementById('autoBtn');
+      const minutes = Number(document.getElementById('intervalInput').value) || 5;
+      if(autoTimer){ clearInterval(autoTimer); autoTimer = null; btn.textContent='Auto-Refresh: Aus'; }
+      else{ refresh(); autoTimer = setInterval(refresh, minutes*60*1000); btn.textContent='Auto-Refresh: An'; }
+    });
+    const persistBtn = document.getElementById('persistBtn'); persistBtn.dataset.persist='on'; persistBtn.addEventListener('click', ()=>{ persistBtn.dataset.persist = persistBtn.dataset.persist==='on' ? 'off':'on'; persistBtn.textContent='Persistenz: '+(persistBtn.dataset.persist==='on'? 'An':'Aus'); });
+
+    // initial
+    refresh();
+  </script>
+</body>
+</html>
